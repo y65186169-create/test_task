@@ -6,6 +6,7 @@
     domain: git.local.test
     app_dir: /opt/gitea-stack
     conf_dir: /etc/gitea-stack
+    cert_dir: "{{ app_dir }}/certs"
     admin_user: gitadmin
     install_docker: true
     enable_firewall: true
@@ -56,7 +57,7 @@
         mode: "{{ item.mode }}"
       loop:
         - { path: "{{ app_dir }}/traefik", mode: "0755" }
-        - { path: "{{ conf_dir }}/certs", mode: "0755" }
+        - { path: "{{ cert_dir }}", mode: "0755" }
         - { path: "{{ conf_dir }}/secrets", mode: "0700" }
 
     # Generated once inside the VM, never stored in Git
@@ -71,22 +72,22 @@
 
     - name: Generate TLS private key
       community.crypto.openssl_privatekey:
-        path: "{{ conf_dir }}/certs/tls.key"
+        path: "{{ cert_dir }}/tls.key"
         mode: "0400"
 
     - name: Generate CSR
       community.crypto.openssl_csr:
-        path: "{{ conf_dir }}/certs/tls.csr"
-        privatekey_path: "{{ conf_dir }}/certs/tls.key"
+        path: "{{ cert_dir }}/tls.csr"
+        privatekey_path: "{{ cert_dir }}/tls.key"
         common_name: "{{ domain }}"
         subject_alt_name: ["DNS:{{ domain }}"]
         extended_key_usage: [serverAuth]
 
     - name: Generate self-signed certificate
       community.crypto.x509_certificate:
-        path: "{{ conf_dir }}/certs/tls.crt"
-        csr_path: "{{ conf_dir }}/certs/tls.csr"
-        privatekey_path: "{{ conf_dir }}/certs/tls.key"
+        path: "{{ cert_dir }}/tls.crt"
+        csr_path: "{{ cert_dir }}/tls.csr"
+        privatekey_path: "{{ cert_dir }}/tls.key"
         provider: selfsigned
         selfsigned_not_after: "+825d"
         mode: "0644"
@@ -149,7 +150,7 @@
     - name: Verify HTTPS endpoint
       ansible.builtin.uri:
         url: "https://{{ domain }}/api/healthz"
-        ca_path: "{{ conf_dir }}/certs/tls.crt"
+        ca_path: "{{ cert_dir }}/tls.crt"
       register: health
       until: health.status == 200
       retries: 20
