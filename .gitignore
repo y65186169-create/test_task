@@ -1,0 +1,4 @@
+.vagrant/
+*.key
+*.crt
+*.log

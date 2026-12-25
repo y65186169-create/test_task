@@ -1,0 +1,19 @@
+http:
+  routers:
+    gitea:
+      rule: Host(`git.local.test`)
+      entryPoints: [websecure]
+      service: gitea
+      tls: {}
+  services:
+    gitea:
+      loadBalancer:
+        servers:
+          - url: http://gitea:3000
+
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /certs/tls.crt
+        keyFile: /certs/tls.key

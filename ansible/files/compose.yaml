@@ -1,0 +1,101 @@
+name: gitea-stack
+
+services:
+  traefik:
+    image: traefik:v3.8.3
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - --ping=true
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      # large git pushes need more than the default timeout
+      - --entrypoints.websecure.transport.respondingTimeouts.readTimeout=600s
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./traefik:/etc/traefik/dynamic:ro
+      - /etc/gitea-stack/certs:/certs:ro
+    networks: [frontend]
+    depends_on:
+      gitea: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 256M }
+
+  gitea:
+    image: docker.gitea.com/gitea:28.5.0-rootless
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      GITEA__database__DB_TYPE: postgres
+      GITEA__database__HOST: db:5432
+      GITEA__database__NAME: gitea
+      GITEA__database__USER: gitea
+      GITEA__database__PASSWD__FILE: /run/secrets/db_password
+      GITEA__security__SECRET_KEY__FILE: /run/secrets/secret_key
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__server__DOMAIN: git.local.test
+      GITEA__server__ROOT_URL: https://git.local.test/
+      GITEA__server__DISABLE_SSH: "true"
+      GITEA__server__START_SSH_SERVER: "false"
+    secrets: [db_password, secret_key]
+    volumes:
+      - gitea-data:/var/lib/gitea
+      - gitea-config:/etc/gitea
+    networks: [frontend, backend]
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits: { cpus: "1.50", memory: 2G }
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      POSTGRES_DB: gitea
+      POSTGRES_USER: gitea
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gitea -d gitea"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "1.00", memory: 1G }
+
+networks:
+  frontend:
+  backend:
+    internal: true
+
+volumes:
+  gitea-data:
+  gitea-config:
+  db-data:
+
+secrets:
+  db_password:
+    file: /etc/gitea-stack/secrets/db_password
+  secret_key:
+    file: /etc/gitea-stack/secrets/secret_key

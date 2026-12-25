@@ -1,0 +1,204 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ANSIBLE_LINT_VERSION: "26.11.1"
+  GRYPE_VERSION: "0.124.0"
+  GRYPE_SHA256: "eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  KICS_IMAGE: "checkmarx/kics:v2.2.3"
+  COMPOSE_FILE_PATH: ansible/files/compose.yaml
+
+jobs:
+  lint:
+    name: Ansible and Compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ansible-lint
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install "ansible-lint==$ANSIBLE_LINT_VERSION"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Install collections
+        run: ansible-galaxy collection install -r ansible/requirements.yml
+      - name: Ansible syntax check
+        run: |
+          mkdir -p reports
+          ansible-playbook -i localhost, ansible/site.yml --syntax-check 2>&1 | tee reports/ansible-syntax.txt
+      - name: ansible-lint
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p reports
+          ansible-lint --profile production ansible/site.yml 2>&1 | tee reports/ansible-lint.txt
+      - name: Validate Docker Compose
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p reports
+          docker compose -f "$COMPOSE_FILE_PATH" config 2>&1 | tee reports/compose-config.txt
+      - name: Upload reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lint-reports
+          path: reports/
+          if-no-files-found: warn
+
+  list-images:
+    name: List Compose images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.list.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        run: |
+          images=$(docker compose -f "$COMPOSE_FILE_PATH" config --images)
+          [ -n "$images" ]
+          echo "images=$(printf '%s\n' "$images" | sort -u | jq -Rsc 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
+
+  cve:
+    name: CVE ${{ matrix.image }}
+    needs: list-images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.list-images.outputs.images) }}
+    env:
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - name: Install Grype
+        run: |
+          file="grype_${GRYPE_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/$file"
+          echo "$GRYPE_SHA256  $file" | sha256sum -c -
+          tar -xzf "$file" grype
+      - name: Scan image
+        run: |
+          mkdir -p reports
+          name=$(printf '%s' "$IMAGE" | tr '/:' '__')
+          echo "REPORT_NAME=$name" >> "$GITHUB_ENV"
+          ./grype "registry:$IMAGE" --only-fixed --fail-on high \
+            -o "table=reports/$name.txt" -o "json=reports/$name.json"
+      - name: Show findings
+        if: ${{ !cancelled() }}
+        run: cat reports/*.txt || true
+      - name: Upload report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cve-${{ env.REPORT_NAME || strategy.job-index }}
+          path: reports/
+          if-no-files-found: warn
+
+  iac:
+    name: IaC misconfigurations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: KICS scan
+        run: |
+          mkdir -p "$RUNNER_TEMP/kics"
+          # no network and read-only sources: the scanner cannot send anything out
+          docker run --rm --network none \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/kics:/out" \
+            "$KICS_IMAGE" scan -p /src -o /out \
+            --report-formats json,sarif,html --no-progress --fail-on critical,high
+      - name: Upload report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iac-report
+          path: ${{ runner.temp }}/kics/
+          if-no-files-found: warn
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # scan the whole history
+          persist-credentials: false
+      - name: Install Gitleaks
+        working-directory: ${{ runner.temp }}
+        run: |
+          file="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$file"
+          echo "$GITLEAKS_SHA256  $file" | sha256sum -c -
+          tar -xzf "$file" gitleaks
+      - name: Scan repository
+        run: |
+          "$RUNNER_TEMP/gitleaks" git . --redact --verbose \
+            --report-format json --report-path "$RUNNER_TEMP/gitleaks.json"
+      - name: Upload report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secrets-report
+          path: ${{ runner.temp }}/gitleaks.json
+          if-no-files-found: warn
+
+  deploy-test:
+    name: Deploy test
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Vagrantfile syntax
+        run: ruby -c Vagrantfile
+      - name: Install Ansible
+        run: sudo apt-get update && sudo apt-get install -y ansible
+      - name: Deploy twice, second run must change nothing
+        working-directory: ansible
+        run: |
+          mkdir -p ../reports
+          run() {
+            sudo /usr/bin/ansible-playbook -i localhost, -c local site.yml \
+              -e install_docker=false -e enable_firewall=false \
+              -e ansible_python_interpreter=/usr/bin/python3
+          }
+          run 2>&1 | tee ../reports/first-run.log
+          run 2>&1 | tee ../reports/second-run.log
+          grep -Eq 'changed=0 .*failed=0' ../reports/second-run.log
+      - name: Check redirect and closed database port
+        run: |
+          curl -sI --resolve git.local.test:80:127.0.0.1 http://git.local.test/ \
+            | grep -i '^location: https://git.local.test/'
+          ! nc -z 127.0.0.1 5432
+      - name: Container logs
+        if: ${{ failure() }}
+        run: sudo docker compose -f /opt/gitea-stack/compose.yaml logs --no-color > reports/containers.log || true
+      - name: Upload logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-logs
+          path: reports/
+          if-no-files-found: warn

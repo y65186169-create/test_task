@@ -1,0 +1,166 @@
+---
+- name: Configure Git server
+  hosts: all
+  become: true
+  vars:
+    domain: git.local.test
+    app_dir: /opt/gitea-stack
+    conf_dir: /etc/gitea-stack
+    admin_user: gitadmin
+    install_docker: true
+    enable_firewall: true
+    compose: "docker compose -f {{ app_dir }}/compose.yaml"
+
+  tasks:
+    - name: Install Docker
+      ansible.builtin.apt:
+        name: [docker.io, docker-compose-v2, python3-cryptography, ufw]
+        update_cache: true
+        cache_valid_time: 3600
+      when: install_docker | bool
+
+    - name: Limit container log size
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        content: |
+          {"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}
+        mode: "0644"
+      when: install_docker | bool
+      notify: Restart Docker
+
+    - name: Enable Docker at boot
+      ansible.builtin.service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Allow SSH, HTTP, HTTPS
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: ["22", "80", "443"]
+      when: enable_firewall | bool
+
+    - name: Enable firewall
+      community.general.ufw:
+        state: enabled
+        default: deny
+        direction: incoming
+      when: enable_firewall | bool
+
+    - name: Create directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ app_dir }}/traefik", mode: "0755" }
+        - { path: "{{ conf_dir }}/certs", mode: "0755" }
+        - { path: "{{ conf_dir }}/secrets", mode: "0700" }
+
+    # Generated once inside the VM, never stored in Git
+    - name: Generate secrets
+      ansible.builtin.copy:
+        dest: "{{ conf_dir }}/secrets/{{ item }}"
+        content: "{{ lookup('ansible.builtin.password', '/dev/null', length=40, chars=['ascii_letters', 'digits']) }}"
+        force: false
+        mode: "0444" # parent directory is 0700
+      loop: [db_password, secret_key, admin_password]
+      no_log: true
+
+    - name: Generate TLS private key
+      community.crypto.openssl_privatekey:
+        path: "{{ conf_dir }}/certs/tls.key"
+        mode: "0400"
+
+    - name: Generate CSR
+      community.crypto.openssl_csr:
+        path: "{{ conf_dir }}/certs/tls.csr"
+        privatekey_path: "{{ conf_dir }}/certs/tls.key"
+        common_name: "{{ domain }}"
+        subject_alt_name: ["DNS:{{ domain }}"]
+        extended_key_usage: [serverAuth]
+
+    - name: Generate self-signed certificate
+      community.crypto.x509_certificate:
+        path: "{{ conf_dir }}/certs/tls.crt"
+        csr_path: "{{ conf_dir }}/certs/tls.csr"
+        privatekey_path: "{{ conf_dir }}/certs/tls.key"
+        provider: selfsigned
+        selfsigned_not_after: "+825d"
+        mode: "0644"
+      notify: Restart Traefik
+
+    - name: Copy Compose file
+      ansible.builtin.copy:
+        src: files/compose.yaml
+        dest: "{{ app_dir }}/compose.yaml"
+        mode: "0644"
+
+    - name: Copy Traefik routes
+      ansible.builtin.copy:
+        src: files/dynamic.yml
+        dest: "{{ app_dir }}/traefik/dynamic.yml"
+        mode: "0644"
+      notify: Restart Traefik
+
+    - name: Start services and wait until healthy
+      ansible.builtin.command: "{{ compose }} up -d --wait --wait-timeout 300"
+      register: up
+      changed_when: up.stderr is search('Started|Created|Recreated')
+
+    - name: Apply pending restarts
+      ansible.builtin.meta: flush_handlers
+
+    - name: List administrators
+      ansible.builtin.command: "{{ compose }} exec -T gitea gitea admin user list --admin"
+      register: admins
+      changed_when: false
+
+    - name: Create administrator
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - -f
+          - "{{ app_dir }}/compose.yaml"
+          - exec
+          - -T
+          - gitea
+          - gitea
+          - admin
+          - user
+          - create
+          - --admin
+          - --must-change-password=false
+          - --username={{ admin_user }}
+          - --email={{ admin_user }}@{{ domain }}
+          - "--password={{ lookup('ansible.builtin.file', conf_dir + '/secrets/admin_password') }}"
+      when: admin_user not in admins.stdout.split()
+      changed_when: true
+      no_log: true
+
+    - name: Resolve domain inside the VM
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        line: "127.0.0.1 {{ domain }}"
+
+    - name: Verify HTTPS endpoint
+      ansible.builtin.uri:
+        url: "https://{{ domain }}/api/healthz"
+        ca_path: "{{ conf_dir }}/certs/tls.crt"
+      register: health
+      until: health.status == 200
+      retries: 20
+      delay: 3
+
+  handlers:
+    - name: Restart Docker
+      ansible.builtin.service:
+        name: docker
+        state: restarted
+
+    - name: Restart Traefik
+      ansible.builtin.command: "{{ compose }} restart traefik"
+      changed_when: true
