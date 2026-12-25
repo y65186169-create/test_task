@@ -2,11 +2,12 @@
 
 ## Запуск
 1. Встановіть VirtualBox 7.1+ і Vagrant.
-2. У теці проєкту: `vagrant up`
-3. Додайте в hosts: `192.168.56.10 git.local.test`
+2. Завантажити `box vagrant box add bento/ubuntu-24.04 --provider virtualbox --architecture amd64`
+3. У теці проєкту: `vagrant up`
+4. Додайте в hosts: `192.168.56.10 git.local.test`
    - Linux/macOS: `/etc/hosts`
    - Windows: `C:\Windows\System32\drivers\etc\hosts` (від адміністратора)
-4. Відкрийте https://git.local.test (сертифікат самопідписаний). Логін `gitadmin`, пароль:
+5. Відкрийте https://git.local.test (сертифікат самопідписаний). Логін `gitadmin`, пароль:
    `vagrant ssh -c "sudo cat /etc/gitea-stack/secrets/admin_password"`
 
 ## Перевірка
